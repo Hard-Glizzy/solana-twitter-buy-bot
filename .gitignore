@@ -1,0 +1,13 @@
+# Secrets — NEVER commit. Holds the wallet PRIVATE_KEY and all API keys.
+.env
+.env.local
+.env.*.local
+*.key
+
+# Runtime state (persisted buy/sell flags)
+data/
+
+# Deps / build
+node_modules/
+dist/
+*.log

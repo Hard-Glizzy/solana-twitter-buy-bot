@@ -42,6 +42,7 @@ const STATE_PATH = (process.env.BOT_STATE_PATH ?? "data/bot.json").trim();
 // DRY_RUN (default TRUE): do everything (detect -> email) EXCEPT the real swap. Set false to go live.
 const DRY_RUN = (process.env.BOT_DRY_RUN ?? "true").toLowerCase() !== "false";
 const MAX_BUY_ATTEMPTS = 6;
+const MAX_SELL_ATTEMPTS = 6; // give-up cap on failed sells — NEVER retry a sell forever (fee-drain guard)
 
 if (!MINT || !BEARER || !HANDLE || !PATTERNS.length) {
   console.error(
@@ -62,6 +63,7 @@ interface State {
   sig?: string;
   gaveUp?: boolean;
   boughtAtMs?: number;
+  sellAttempts?: number;
   fullySold?: boolean;
 }
 
@@ -197,19 +199,36 @@ async function tokenBalanceRaw(connection: Connection, owner: PublicKey, mint: s
 }
 
 // Time exit: BOT_MAX_HOLD_SEC after the buy, sell the ENTIRE position at any price.
+// Drain-resistant: (1) a failed BALANCE READ is not treated as a sell — we retry, never sell blind;
+// (2) a 0 balance (e.g. you sold manually) is NEVER turned into a swap — a "sell zero" tx fails on-chain
+// yet still burns a fee; (3) if the swap itself keeps failing (illiquid token), we GIVE UP after
+// MAX_SELL_ATTEMPTS instead of retrying forever and bleeding fees.
 async function manageSells(connection: Connection, wallet: ReturnType<typeof loadKeypair>, state: State): Promise<void> {
   if (!state.boughtAtMs || state.fullySold) return;
   if (Date.now() - state.boughtAtMs < MAX_HOLD_SEC * 1000) return;
-  const bal = await tokenBalanceRaw(connection, wallet.publicKey, MINT);
-  if (bal <= 0n) { state.fullySold = true; saveState(state); return; }
-  console.log(`${(MAX_HOLD_SEC / 60).toFixed(0)}min exit — selling ENTIRE position (${bal} raw), any price`);
+  let bal: bigint;
+  try { bal = await tokenBalanceRaw(connection, wallet.publicKey, MINT); }
+  catch (e: any) { console.error(`balance read failed (will retry, not a sell attempt): ${e.message ?? e}`); return; }
+  if (bal <= 0n) { state.fullySold = true; saveState(state); return; } // nothing to sell -> never a 0-amount swap
   if (DRY_RUN) { console.log(`DRY_RUN — would sell ${bal} raw (no swap)`); state.fullySold = true; saveState(state); return; }
-  const quote = await getSellQuote(MINT, bal.toString());
-  const sig = await executeSwap(connection, wallet, quote);
-  state.fullySold = true; saveState(state);
-  console.log(`SOLD ALL — https://solscan.io/tx/${sig}`);
-  await sendEmail(`SELL ALL (${(MAX_HOLD_SEC / 60).toFixed(0)}min)`,
-    `Sold the entire position ${(MAX_HOLD_SEC / 60).toFixed(0)} min after buy.\nhttps://solscan.io/tx/${sig}`).catch(() => {});
+  try {
+    console.log(`${(MAX_HOLD_SEC / 60).toFixed(0)}min exit — selling ENTIRE position (${bal} raw), any price`);
+    const quote = await getSellQuote(MINT, bal.toString());
+    const sig = await executeSwap(connection, wallet, quote);
+    state.fullySold = true; saveState(state);
+    console.log(`SOLD ALL — https://solscan.io/tx/${sig}`);
+    await sendEmail(`SELL ALL (${(MAX_HOLD_SEC / 60).toFixed(0)}min)`,
+      `Sold the entire position ${(MAX_HOLD_SEC / 60).toFixed(0)} min after buy.\nhttps://solscan.io/tx/${sig}`).catch(() => {});
+  } catch (e: any) {
+    state.sellAttempts = (state.sellAttempts ?? 0) + 1; saveState(state);
+    console.error(`sell failed (attempt ${state.sellAttempts}/${MAX_SELL_ATTEMPTS}): ${e.message ?? e}`);
+    if (state.sellAttempts === 1) await sendEmail("SELL FAILED — retrying", String(e.message ?? e)).catch(() => {});
+    if (state.sellAttempts >= MAX_SELL_ATTEMPTS) {
+      state.fullySold = true; saveState(state); // GIVE UP — stop retrying so we can't bleed fees
+      await sendEmail("SELL GAVE UP",
+        `After ${MAX_SELL_ATTEMPTS} failed attempts (illiquid, or already sold manually?). No more retries — check the position by hand.`).catch(() => {});
+    }
+  }
 }
 
 async function main(): Promise<void> {
